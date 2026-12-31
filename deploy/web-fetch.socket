@@ -1,0 +1,12 @@
+[Unit]
+Description=Local web fetch socket
+ConditionPathExists=/run/web-fetch-policy/deny
+
+[Socket]
+ListenStream=/run/web-fetch/request.sock
+DirectoryMode=0750
+SocketGroup=web-fetch-client
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes

@@ -61,6 +61,14 @@ class Site(BaseHTTPRequestHandler):
         print("GET", address, self.path, flush=True)
         if any(self.headers.get(h) for h in ("X-Forwarded-For", "Authorization", "Cookie", "Referer")):
             return self.send_error(403)
+        if self.path == "/trickle":
+            self.send_response(200)
+            self.send_header("Content-Length", "40")
+            self.end_headers()
+            for _ in range(40):
+                self.wfile.write(b"x")
+                time.sleep(.5)
+            return
         if self.path == "/pause":
             Path("/run/read-waiting").touch()
             time.sleep(10)
@@ -68,14 +76,28 @@ class Site(BaseHTTPRequestHandler):
             time.sleep(5)
         targets = {"/go": "https://second.test/end", "/internal": "https://private.test/",
                    "/loop": "https://site.test/loop", "/down": "http://site.test/"}
-        target = targets.get(self.path)
+        target = targets.get(self.path.split("?")[0])
         self.send_response(302 if target else 200)
         if target:
             self.send_header("Location", target)
             self.send_header("Set-Cookie", "fixture=1")
         if self.path == "/compressed":
             self.send_header("Content-Encoding", "gzip")
+        if self.path == "/headers":
+            for i in range(10):
+                self.send_header(f"X-{i}", "x" * 4000)
+        if self.path == "/oversize":
+            self.send_header("Content-Length", str(8 * 1024**2 + 1))
+            self.end_headers()
+            return
+        media = {"/page": "text/html", "/manual": "application/pdf", "/json": "application/json",
+                 "/csv": "text/csv"}.get(self.path, "text/plain")
+        self.send_header("Content-Type", media + "; charset=utf-8")
         body = {"/long": b"x" * 10000, "/manual": b"%PDF-1.7", "/photo": b"\xff\xd8\xff",
+                "/page": b"<title>Title</title><style>x</style><h2>News</h2><p>Tea &amp; coffee</p><script>hidden</script><img src='/unused'>",
+                "/empty": b"", "/json": b'{"value":12}', "/csv": b"col\nfoo",
+                "/limit": b"x" * 8388608 if self.path == "/limit" else b"",
+                "/unicode": "ë".encode() * 8001,
                 "/article": b"<p>Fixture</p>"}.get(self.path, address.encode())
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
