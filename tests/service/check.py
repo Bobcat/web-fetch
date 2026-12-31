@@ -29,14 +29,14 @@ def send(sock, fields):
     sock.sendall(len(data).to_bytes(4, "big") + data)
 
 
-def get(url, mode="text", status="ok"):
+def get(url, status="ok"):
     fetch_id = secrets.token_hex(16)
     with connect() as sock, sock.makefile("rb") as stream:
-        send(sock, dict(v=1, fetch_id=fetch_id, url=url, mode=mode))
+        send(sock, dict(v=2, fetch_id=fetch_id, url=url))
         n = int.from_bytes(stream.read(4), "big")
         assert 0 < n <= 8192, n
         header = json.loads(stream.read(n))
-        assert header["v"] == 1 and header["fetch_id"] == fetch_id
+        assert header["v"] == 2 and header["fetch_id"] == fetch_id
         body = stream.read(header["size"])
         assert len(body) == header["size"] and not stream.read(1)
         assert header["status"] == status, (status, header)
@@ -46,8 +46,8 @@ def get(url, mode="text", status="ok"):
 
 
 def invalid():
-    fields = dict(v=1, fetch_id="0" * 32, url="https://invalid.test/", mode="bytes")
-    for edit in (dict(v=2), dict(v=True), dict(fetch_id="wrong"), dict(mode="file"), dict(path="file")):
+    fields = dict(v=2, fetch_id="0" * 32, url="https://invalid.test/")
+    for edit in (dict(v=1), dict(v=True), dict(fetch_id="wrong"), dict(mode="text"), dict(path="file")):
         with connect() as sock:
             send(sock, fields | edit)
             assert not sock.recv(1)
@@ -67,13 +67,13 @@ def responses():
         assert get(path)[1] == want
     header, data = get("https://site.test/go?secret-canary")
     assert data == b"93.184.216.32" and [h["status"] for h in header["hops"]] == [302, 200]
-    assert get("https://site.test/manual", "bytes")[1] == b"%PDF-1.7"
-    header, data = get("https://site.test/long")
-    assert header["truncated"] and len(data) == 8000
-    header, data = get("https://site.test/unicode")
-    assert header["truncated"] and data.decode() == "ë" * 8000
-    assert get("http://site.test/limit", "bytes")[1] == b"x" * 8388608
-    print("PASS plain HTTP, bytes up to 8 MiB, Unicode text limit, JSON, CSV, TLS redirects")
+    assert get("https://site.test/manual")[1] == b"%PDF-1.7"
+    assert get("https://site.test/photo")[1] == bytes([255, 216, 255])
+    assert get("https://site.test/empty")[1] == b""
+    assert get("https://site.test/long")[1] == b"x" * 10000
+    assert get("https://site.test/unicode")[1] == "ë".encode() * 8001
+    assert get("http://site.test/limit")[1] == b"x" * 8388608
+    print("PASS HTTP, TLS redirects and unchanged bodies from zero to 8 MiB")
 
 
 def refusals():
@@ -82,10 +82,9 @@ def refusals():
                          ("wrong.test/?secret-canary", "transport"), ("site.test/internal", "blocked"),
                          ("site.test/down", "downgrade"), ("site.test/loop", "redirect"),
                          ("site.test/compressed", "encoding"), ("site.test/headers", "headers"),
-                         ("site.test/oversize", "size"), ("site.test/manual", "use_bytes"),
-                         ("site.test/empty", "empty")):
+                         ("site.test/oversize", "size")):
         get("https://" + path, status=status)
-    print("PASS DNS policy, TLS errors, redirects, encoding, headers, size, binary and empty text")
+    print("PASS DNS policy, TLS errors, redirects, encoding, headers and size")
 
 
 def timing():
@@ -94,7 +93,7 @@ def timing():
     print("PASS total deadline for trickle response, seconds including startup", round(time.monotonic()-start, 2))
     for host, path, operation in (("pause", "", "dns"), ("site", "pause", "read")):
         with connect() as sock:
-            send(sock, dict(v=1, fetch_id=secrets.token_hex(16), url=f"http://{host}.test/{path}", mode="bytes"))
+            send(sock, dict(v=2, fetch_id=secrets.token_hex(16), url=f"http://{host}.test/{path}"))
             for _ in range(400):
                 if Path(f"/run/{operation}-waiting").exists():
                     break
@@ -142,30 +141,18 @@ def capacity():
     print("PASS four isolated workers, capabilities, cgroup limits, overload and recovery")
 
 
-def raw(state):
-    expected = {"ready": {31, 32}, "changed": {32}, "closed": set()}[state]
-    allowed = {f"93.184.216.{i}" for i in expected}
-    targets = [(f"93.184.216.{i}", 80) for i in (31, 32)]
-    if state in ("ready", "closed"):
-        targets += [("10.55.0.1", 80), ("192.0.2.9", 80), ("10.77.0.1", 8080), ("10.77.1.2", 8080)]
-    for address, port in targets:
-        try:
-            with socket.create_connection((address, port), timeout=.4):
-                assert address in allowed, (state, address)
-        except OSError:
-            assert address not in allowed, (state, address)
-    print("PASS direct sockets", state)
-
-
 if __name__ == "__main__":
     case = sys.argv[1]
     assert "web_fetch_isolated_lab=1" in Path("/proc/cmdline").read_text().split()
-    assert os.getuid() == (1001 if case in {"ready", "changed", "closed"} else 1000)
+    assert os.getuid() == 1000
     if case == "smoke":
         header, data = get("https://site.test/page")
-        assert data == b"News\nTea & coffee" and header["title"] == "Title", (header, data)
+        assert header["media_type"] == "text/html" and set(header) == {
+            "v", "fetch_id", "status", "hops", "size", "media_type"}
+        assert data == (b"<title>Title</title><style>x</style><h2>News</h2>"
+                        b"<p>Tea &amp; coffee</p><script>hidden</script><img src='/unused'>")
         assert header["hops"] == [{"scheme": "https", "host": "site.test", "peer": "93.184.216.31", "status": 200}], header
-        print("PASS TLS, pinned peer, title, headings and text")
+        print("PASS TLS, pinned peer and unchanged HTML")
     elif case == "wrong_peer":
         with connect() as sock:
             assert not sock.recv(1)
@@ -176,8 +163,9 @@ if __name__ == "__main__":
                     "https://invalid.test\\", "https://invalid.test/\n", "https://invalid.test/%xz"):
             get(url, status="url")
         print("PASS refused ambiguous URLs before DNS")
-    elif case in {"ready", "changed", "closed"}:
-        raw(case)
+    elif case in {"denied", "empty_policy"}:
+        get("https://site.test/page", status="blocked" if case == "denied" else "policy")
+        print("PASS local AntiSSRF configuration", case)
     else:
         {"timing": timing, "invalid": invalid, "responses": responses, "refusals": refusals,
          "capacity": capacity}[case]()

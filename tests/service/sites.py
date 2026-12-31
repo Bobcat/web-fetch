@@ -72,8 +72,6 @@ class Site(BaseHTTPRequestHandler):
         if self.path == "/pause":
             Path("/run/read-waiting").touch()
             time.sleep(10)
-        if self.path == "/slow":
-            time.sleep(5)
         targets = {"/go": "https://second.test/end", "/internal": "https://private.test/",
                    "/loop": "https://site.test/loop", "/down": "http://site.test/"}
         target = targets.get(self.path.split("?")[0])
@@ -97,14 +95,13 @@ class Site(BaseHTTPRequestHandler):
                 "/page": b"<title>Title</title><style>x</style><h2>News</h2><p>Tea &amp; coffee</p><script>hidden</script><img src='/unused'>",
                 "/empty": b"", "/json": b'{"value":12}', "/csv": b"col\nfoo",
                 "/limit": b"x" * 8388608 if self.path == "/limit" else b"",
-                "/unicode": "ë".encode() * 8001,
-                "/article": b"<p>Fixture</p>"}.get(self.path, address.encode())
+                "/unicode": "ë".encode() * 8001}.get(self.path, address.encode())
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ssl.SSLEOFError):
-            if self.path not in {"/slow", "/pause"}:
+            if self.path != "/pause":
                 raise
 
     def log_message(self, *args):
@@ -113,7 +110,8 @@ class Site(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     if ("web_fetch_isolated_lab=1" not in Path("/proc/cmdline").read_text().split()
-            or {p.name for p in Path("/sys/class/net").iterdir()} != {"lo", "fixtures"}):
+            or Path("/sys/class/dmi/id/sys_vendor").read_text().strip() != "QEMU"
+            or {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}):
         raise SystemExit("Offline VM only")
     threading.Thread(target=dns, daemon=True).start()
     http = ThreadingHTTPServer(("0.0.0.0", 80), Site)

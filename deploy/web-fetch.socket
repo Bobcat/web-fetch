@@ -1,6 +1,6 @@
 [Unit]
 Description=Local web fetch socket
-ConditionPathExists=/run/web-fetch-policy/deny
+ConditionFileNotEmpty=/opt/web-fetch/root/etc/deny
 
 [Socket]
 ListenStream=/run/web-fetch/request.sock

@@ -4,9 +4,7 @@ Description=One isolated web fetch
 [Service]
 User=web-fetch
 Group=web-fetch
-NetworkNamespacePath=/run/netns/fetch-client
 RootDirectory=/opt/web-fetch/root
-BindReadOnlyPaths=/run/web-fetch-policy/deny:/etc/deny /run/web-fetch-policy/resolv.conf:/etc/resolv.conf
 ProtectSystem=strict
 ProtectHome=yes
 PrivateDevices=yes

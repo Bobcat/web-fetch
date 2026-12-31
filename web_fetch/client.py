@@ -1,6 +1,5 @@
 """One checked GET per hop. This module runs only in the disposable worker."""
 
-from html.parser import HTMLParser
 import http.client
 from pathlib import Path
 import re
@@ -10,8 +9,6 @@ from AntiSSRF import AntiSSRFError, AntiSSRFPolicy, PolicyConfigOptions
 import requests
 
 MAX_BODY = 8 * 1024**2
-MAX_TEXT = 8000
-BLOCKS = {"br", "p", "li", "tr", "div", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6"}
 # Bound the HTTP parser's work before checking the aggregate header size.
 http.client._MAXLINE = 8192
 http.client._MAXHEADERS = 64
@@ -39,76 +36,16 @@ def checked(url):
     return parts._replace(fragment="")
 
 
-class Article(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.skip = []
-        self.title = ""
-        self.in_title = False
-        self.text = ""
-        self.break_line = False
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "template", "noscript", "svg", "iframe"):
-            self.skip.append(tag)
-        elif tag == "title":
-            self.in_title = True
-        elif tag in BLOCKS:
-            self.break_line = True
-
-    def handle_endtag(self, tag):
-        if self.skip and self.skip[-1] == tag:
-            self.skip.pop()
-        elif tag == "title":
-            self.in_title = False
-        elif tag in BLOCKS:
-            self.break_line = True
-
-    def handle_data(self, data):
-        if self.skip or len(self.text) > MAX_TEXT:
-            return
-        words = re.finditer(r"\S+", data)
-        if self.in_title:
-            self.title = " ".join(data[:400].split())[:200]
-            return
-        for word in words:
-            if self.text:
-                self.text += "\n" if self.break_line else " "
-            self.text += word[0][:MAX_TEXT + 1 - len(self.text)]
-            self.break_line = False
-            if len(self.text) > MAX_TEXT:
-                break
-
-
-def extract(body, meta):
-    media = meta["media_type"]
-    if media not in {"text/html", "text/plain", "text/csv", "application/json"}:
-        raise Refused("use_bytes")
+def fetch(url, meta):
     try:
-        text = body.decode("utf-8-sig")
-    except UnicodeError:
-        raise Refused("use_bytes") from None
-    if media == "text/html":
-        parser = Article()
-        parser.feed(text)
-        parser.close()
-        text, meta["title"] = parser.text, parser.title
-    if not text or text.isspace():
-        raise Refused("empty")
-    meta["truncated"] = len(text) > MAX_TEXT
-    return text[:MAX_TEXT].encode()
-
-
-def fetch(url, mode, meta):
-    try:
-        return "ok", read(url, mode, meta)
+        return "ok", read(url, meta)
     except Refused as exc:
         return str(exc), b""
     except AntiSSRFError:
         return "blocked", b""
 
 
-def read(url, mode, meta):
+def read(url, meta):
     denied = Path("/etc/deny").read_text().splitlines()
     if not denied:
         raise Refused("policy")
@@ -155,4 +92,4 @@ def read(url, mode, meta):
                 data = response.raw.read(MAX_BODY + 1, decode_content=False)
                 if len(data) > MAX_BODY:
                     raise Refused("size")
-                return extract(data, meta) if mode == "text" else data
+                return data

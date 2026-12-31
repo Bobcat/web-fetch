@@ -22,8 +22,8 @@ def request(stream):
     if len(data) != size:
         raise ValueError
     header = json.loads(data.decode())
-    if (header.keys() != {"v", "fetch_id", "url", "mode"} or type(header["v"]) is not int
-            or header["v"] != 1 or header["mode"] not in ("text", "bytes")
+    if (header.keys() != {"v", "fetch_id", "url"} or type(header["v"]) is not int
+            or header["v"] != 2
             or not re.fullmatch("[0-9a-f]{32}", header["fetch_id"]) or not isinstance(header["url"], str)):
         raise ValueError
     return header
@@ -38,7 +38,7 @@ def serve(sock):
         header = request(stream)
     sock.settimeout(None)
     start = time.monotonic()
-    meta = {"v": 1, "fetch_id": header["fetch_id"], "hops": []}
+    meta = {"v": 2, "fetch_id": header["fetch_id"], "hops": []}
     ready, signal = os.pipe()
     result = ("transport", b"")
 
@@ -46,7 +46,7 @@ def serve(sock):
         nonlocal result
         try:
             from client import fetch
-            result = fetch(header["url"], header["mode"], meta)
+            result = fetch(header["url"], meta)
         except Exception:
             result = ("transport", b"")
         finally:

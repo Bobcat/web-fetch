@@ -21,24 +21,16 @@ systemctl daemon-reload
 systemctl start systemd-journald.socket
 systemctl start web-fetch.socket
 test ! -S /run/web-fetch/request.sock
-echo 'PASS no socket before network policy'
+echo 'PASS no socket before AntiSSRF configuration'
 
-bash deploy/network.sh
-ip netns add sites
-ip -n sites link set lo up
-ip -n sites link add fixtures type veth peer name outside netns fetch-router
-ip -n fetch-router addr add 10.77.1.2/30 dev outside
-ip -n fetch-router link set outside up
-ip -n sites addr add 10.77.1.1/30 dev fixtures
-ip -n sites link set fixtures up
-ip -n sites route add 10.77.0.0/30 via 10.77.1.2
-for address in 93.184.216.{30..33} 192.0.2.9 10.55.0.1; do
-    ip -n sites addr add "$address/32" dev lo
+# Synthetic sites live on loopback in this disconnected guest.
+for address in 93.184.216.{30..33} 10.55.0.1; do
+    ip addr add "$address/32" dev lo
 done
 OPENSSL_CONF=/etc/ssl/openssl.cnf openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 1 -nodes \
   -subj '/CN=site.test' -addext 'subjectAltName=DNS:site.test,DNS:second.test,DNS:switch.test,DNS:dual.test' \
   -keyout /run/site.key -out /run/site.pem
-ip netns exec sites python3 -u tests/isolated/sites.py >/run/sites.log 2>&1 &
+python3 -u tests/service/sites.py >/run/sites.log 2>&1 &
 server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 for i in {1..100}; do test ! -f /run/sites-ready || break; sleep .05; done
@@ -52,15 +44,9 @@ busybox cp -a /usr/bin/python3* "$root/usr/bin/"
 busybox cp -a /opt/packages/. web_fetch/*.py "$root/app/"
 busybox cp /run/site.pem "$root/etc/ca.pem"
 echo 'hosts: dns' >"$root/etc/nsswitch.conf"
-touch "$root/etc/deny" "$root/etc/resolv.conf"
-lease() {
-    until=$(awk -v ttl="$1" '{print int($1)+ttl}' /proc/uptime)
-    printf '{"boot":"%s","until":%s,"resolver":"93.184.216.30","public":["%s"],"internal":[]}\n' \
-        "$(cat /proc/sys/kernel/random/boot_id)" "$until" "$2" >/run/web-fetch-uplink.json
-    python3 deploy/policy.py open
-}
+printf 'nameserver 93.184.216.30\nsearch .\noptions no-aaaa timeout:4 attempts:1\n' >"$root/etc/resolv.conf"
+echo '93.184.216.33/32' >"$root/etc/deny"
 client() { setpriv --reuid=1000 --regid=1000 --clear-groups python3 -u tests/service/check.py "$1"; }
-lease 60 93.184.216.33
 systemctl start web-fetch.socket
 client smoke
 client capacity
@@ -68,11 +54,8 @@ echo CLIENT_UID=65534 >/etc/web-fetch/client.env
 client wrong_peer
 echo CLIENT_UID=1000 >/etc/web-fetch/client.env
 client responses
-lease 60 93.184.216.33
 client refusals
-lease 60 93.184.216.33
 client timing
-lease 60 93.184.216.33
 client urls
 client invalid
 test "$(grep -c '^DNS switch 1' /run/sites.log)" = 2
@@ -87,45 +70,12 @@ grep -Eq '^[0-9a-f]{32} 1 GET deadline 0 10[0-9]{3}$' /run/journal.log
 if { cat /run/journal.log; busybox dmesg; } | grep -Ei 'secret-canary|[.]test|93[.]184[.]216[.]'; then exit 1; fi
 echo 'PASS redacted service journal and kernel log'
 
-# Test a real listener on both router interfaces, even after the filter disappears.
-ip netns exec fetch-router setpriv --reuid=1001 --regid=1001 --clear-groups python3 -c '
-import socket
-with socket.create_server(("0.0.0.0", 8080)) as server:
-    while True:
-        server.accept()[0].close()
-' &
-listener=$!
-trap 'kill "$listener" "$server" 2>/dev/null || true' EXIT
-raw() {
-    ip netns exec fetch-router grep -q ' 00000000:1F90 00000000:0000 0A ' /proc/net/tcp
-    ip netns exec fetch-client setpriv --reuid=1001 --regid=1001 --clear-groups python3 -u tests/service/check.py "$1"
-}
-lease 60 93.184.216.33
-raw ready
-ip netns exec fetch-router nft delete table ip fetch
-raw closed
-lease 60 93.184.216.31
-raw changed
-python3 deploy/policy.py close
-ip route add 93.184.216.31/32 dev lo table 150
-lease 60 93.184.216.33
-raw changed
-python3 deploy/policy.py close
-ip route del 93.184.216.31/32 dev lo table 150
-lease 60 93.184.216.33
-raw ready
-if lease -1 93.184.216.33; then exit 1; fi
-raw closed
-lease 60 93.184.216.33
-rm /run/web-fetch-uplink.json
-if python3 deploy/policy.py open; then exit 1; fi
-raw closed
-lease 7 93.184.216.33
-raw ready
-sleep 8
-raw closed
-echo 'PASS filter loss and reload, public IP change, VPN table change and lease expiry'
-lease 60 93.184.216.33
+# The worker checks the local AntiSSRF list on every request.
+echo '93.184.216.31/32' >"$root/etc/deny"
+client denied
+: >"$root/etc/deny"
+client empty_policy
+echo '93.184.216.33/32' >"$root/etc/deny"
 systemctl restart web-fetch.socket
 client smoke
 echo 'PASS socket restart'
