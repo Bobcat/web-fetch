@@ -1,126 +1,111 @@
 # web-fetch
 
-Can an app fetch a public web page without giving a URL access to the
-host or its private network? This repository tests two independent
-controls. An HTTP client checks each destination. A separate router
-restricts where the client can connect, even when it opens a socket
-directly.
+Fetch a public web page or download a file through a private Unix socket.
+Each request runs in a fresh Linux process. The caller gets up to 8,000
+characters of text or 8 MiB of bytes. The worker has no access to the
+caller's files, browser session or API keys.
 
-**Status** · Offline experiments only. The repository has no running
-service, public endpoint or installation for a connected machine.
+**Tested offline in QEMU.** A connected installation needs a separate
+uplink and an authoritative list of the site's public and internal
+addresses. Leave the socket off until you can enforce both requirements.
 
-[Isolation](#isolation) · [Results](#results) · [Repeat the tests](#repeat-the-tests) · [Limits](#limits)
+[How it works](#how-it-works) · [Request and reply](#request-and-reply) ·
+[Network policy](#network-policy) · [Tests](#tests)
 
-## Isolation
-
-A URL may resolve to a private address, change its answer or redirect
-to another host. The fixtures simulate all three inside one disposable
-virtual machine. All addresses, including the public-looking ones, end
-inside the guest. The VM has no network adapter.
+## How it works
 
 ```text
-QEMU guest
-  client namespace          router namespace          fixture servers
-  unprivileged process ───► nftables + route rule ───► DNS, HTTP, HTTPS
-         │                         │
-         └─ raw TCP test           └─ no matching rule, no route
+local app ── Unix socket ──► systemd ──► disposable worker
+                                            │
+                                 checked HTTP(S) request
+                                            │
+                                  isolated IPv4 router
+                                            │
+                                    dedicated uplink
 ```
 
-For example, `GET https://site.test/go` returns a redirect to
-`https://second.test/end`. The client starts a fresh request, checks
-the new destination and verifies its TLS certificate. A redirect to
-`private.test` must stop before an HTTP request reaches that server.
+The calling app decides which URLs a user may request and where to save
+a download. The [worker](web_fetch/worker.py) checks the connecting UID.
+The [HTTP client](web_fetch/client.py) uses Microsoft AntiSSRF and Requests
+to resolve and validate each hop. A separate router limits connections
+even if a process opens a socket directly.
 
-## Results
-
-The following checks passed in an offline Linux guest on 31 December 2026.
-The first four rows apply the [OWASP guidance for external destinations](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html#case-2-application-can-send-requests-to-any-external-ip-address-or-domain-name)
-to the test network. The last two cover resource use and cancellation.
-
-| Control | What the tests observed |
+| [OWASP guidance for external destinations](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html#case-2-application-can-send-requests-to-any-external-ip-address-or-domain-name) and local controls | Enforcement |
 | --- | --- |
-| Limit requests | The fixture's URL rules rejected an unsupported scheme, explicit port, userinfo and an IP literal. Only names ending in `.test` are accepted |
-| Check each address | Private, mixed and simulated own addresses failed. A DNS change stopped the second request. The dual-stack fixture worked over IPv4. A truncated DNS response triggered a retry over TCP. A wrong-name certificate failed |
-| Check redirects | A second site worked without a cookie. A private target, an HTTPS downgrade and a loop failed |
-| Restrict routes independently | Removing the filter cut off both sites. Both router addresses stayed unreachable even with a listener. Marking one site as our own blocked only that site |
-| Bound responses | The client read an HTML snippet and two binary signatures. It rejected non-identity encoding and bodies over 1 KiB. A silent server hit the one-second read timeout |
-| Limit workers | An unrelated user and a second connection while busy were refused. Closing the socket freed the worker during both DNS and an HTTP read |
+| Limit protocols | GET to a DNS name over HTTP on 80 or HTTPS on 443. No caller headers, IP literals or credentials |
+| Check each destination | Reject mixed public and denied answers. Pin the first checked IPv4 address and verify TLS against the original hostname |
+| Check redirects | At most three. Start a fresh request without cookies and reject HTTPS downgrades |
+| Restrict network access | Permit the designated DNS resolver and public web destinations only while the network policy is current |
+| Bound resources | Four workers, eight tasks and 128 MiB per worker. A ten-second deadline covers all hops. Disconnect to cancel |
 
-[The HTTP test](tests/isolated/check.py) uses Microsoft AntiSSRF with
-Requests. It uses the mounted adapter directly because Requests 2.34.2
-can consume a redirect body while preparing the next request, even with
-`allow_redirects=False`. The adapter streams each response. The test
-closes redirects without reading their bodies.
+The client asks for identity encoding and rejects compressed responses.
+It reads redirects through the mounted adapter because Requests can read
+a redirect body even when automatic redirects are disabled.
 
-[The socket test](tests/isolated/activation.py) runs separately.
-With systemd `Accept=yes` the client saw PID 1 and UID 0. The worker saw
-the client's UID. It ran with no effective capabilities, no new privileges,
-64 MiB of memory and a limit of eight tasks. A new process handled the
-next connection after each cancellation. The worker could use its
-inherited socket but could not create another Unix socket. In these
-fully emulated runs, we observed exit within about 55 ms of disconnect.
-The test polls every 25 ms. This is no guarantee of production latency.
+## Request and reply
 
-## Repeat the tests
+Connect to `/run/web-fetch/request.sock` and verify the peer before
+sending anything. On the tested systemd setup the listening peer is PID 1,
+UID 0. Use a fresh connection and a random 16-byte ID for each request.
 
-Use a **disposable offline QEMU guest**. The scripts change network
-namespaces, routing and temporary systemd units inside it. Discard the
-guest after each run.
+Prefix each UTF-8 JSON header with its length as a four-byte unsigned
+big-endian integer. The header limit is 8 KiB. Send just the request
+header and keep the socket open.
 
-1. Prepare an x86-64 Linux guest with systemd as PID 1, cgroup v2,
-   Bash, iproute2, nftables, OpenSSL, util-linux and Python 3.12. Provide
-   UIDs and GIDs 1000, 1001 and 65534. Stage [the test directory](tests/isolated)
-   and the wheels in [requirements.txt](tests/isolated/requirements.txt)
-   in advance. Make the packages importable by the unprivileged client.
-   The recorded run used QEMU 8.2, kernel 6.8 and systemd 255.
-2. Boot with `-nic none` and the guest kernel argument
-   `web_fetch_isolated_lab=1`. Use no host shares, data or credentials.
-   Only loopback should exist and be up. The guest needs veth, network
-   namespaces, policy routing, nftables and memory and task controllers.
-3. As root **inside that guest**, run `bash tests/isolated/run.sh`.
-   Check for exit code 0 and `PASS new worker after both disconnects`.
-   The log should include two expected refusals while the slot is busy.
-
-### VM recipe
-
-The run used an Ubuntu 24.04 x86-64 kernel and an in-memory root
-filesystem. Prepare the guest image separately. No image is distributed.
-
-- Host packages for the build and boot include `qemu-system-x86`,
-  `seabios`, `cpio`, `kmod` and `zstd`.
-- Guest packages include `bash`, `busybox`, `coreutils`, `grep`,
-  `iproute2`, `nftables`, `openssl`, `python3.12`, `systemd` and
-  `util-linux`, with their libraries. Include `nf_tables`, `nfnetlink`,
-  `nft_reject_inet` and `veth` with their kernel dependencies.
-- The guest's `/init` mounts proc, sysfs, devtmpfs, devpts and tmpfs
-  for `/run` and `/dev/shm`, brings up loopback, loads the modules and
-  executes systemd. A one-shot unit runs the test with its wheel directory
-  on `PYTHONPATH`, writes to the serial console and powers off the guest.
-  Build the initramfs from this prepared tree in `newc` format.
-
-Run QEMU as an unprivileged user. The example uses the packaged QEMU
-firmware paths and names the prepared kernel and initramfs explicitly.
-
-```sh
-qemu-system-x86_64 -no-user-config -nodefaults -display none \
-  -monitor none -serial stdio -m 3100 -cpu max -accel tcg,thread=multi \
-  -smp 3 -nic none -no-reboot \
-  -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
-  -kernel vmlinuz-6.8.0-163-generic -initrd offline-lab.img \
-  -append 'console=ttyS0 quiet panic=-1 rdinit=/init web_fetch_isolated_lab=1 systemd.show_status=false'
+```json
+{"v":1,"fetch_id":"7bda048626a9458b87b2c8a17937e210","mode":"text","url":"https://example.org/article"}
 ```
 
-Read the guest test result on the serial console. A clean QEMU exit
-only tells you that the VM stopped.
+An example reply header for a five-byte body containing `Hello` follows.
 
-## Limits
+```json
+{
+  "v": 1,
+  "fetch_id": "7bda048626a9458b87b2c8a17937e210",
+  "status": "ok",
+  "hops": [{"host":"example.org","scheme":"https","peer":"93.184.216.34","status":200}],
+  "media_type": "text/plain",
+  "truncated": false,
+  "size": 5
+}
+```
 
-The lab permits only fixed destinations. It does not discover a host's
-public IP, track VPN routes or prove that a production firewall stays
-closed during startup and address changes. The test servers return
-synthetic bytes. No document parser or real website is involved. These
-checks cover individual controls. A deployable fetch service still needs
-an authenticated protocol, general URL validation, process and filesystem
-isolation, header limits and verification of its network policy. A read
-timeout limits silence. A separate deadline must bound the entire request
-across redirects, even if a server keeps sending a few bytes at a time.
+Read exactly `size` bytes after the header. Check version, ID, field
+types, limits and EOF. Discard partial replies. A rejected peer, malformed
+request or busy service can close the connection without a reply.
+
+- `text` accepts UTF-8 HTML, plain text, CSV and JSON. HTML yields the title
+  and readable text, with headings on separate lines. The parser runs no
+  scripts and loads no subresources. Check `truncated` before using the text.
+- `bytes` returns the complete body of a successful response. Treat it as
+  untrusted. No filename or filesystem path crosses the socket.
+- A refusal carries a fixed status and zero bytes. For example, `blocked`
+  means the address policy refused a request, `use_bytes` means the content
+  cannot be read as text and `size` means the body exceeded 8 MiB.
+
+The service journal records the request ID, hop count, GET, outcome, byte
+count and elapsed milliseconds. Hostnames and addresses in the reply are
+diagnostics for the caller. URLs and response data stay out of the log.
+
+## Network policy
+
+[Deployment requirements](deploy/README.md) cover the worker root,
+socket permissions, network namespaces and address inventory.
+A stale or missing inventory closes the route. The site must withdraw
+access **before** its addresses or routes change. A short expiry alone
+cannot guarantee this. The destination sees the uplink's public address.
+
+## Tests
+
+Use a disposable VM with no network adapter. The tests create network
+namespaces, change routes and start temporary systemd units inside it.
+Never run them on a workstation or a connected server.
+
+- [Service tests](tests/service/README.md) exercise the production units,
+  client and network rules together, including cancellation, worker
+  limits, redirects, expired policy and journal checks.
+- [Component tests](tests/isolated/README.md) exercise the original fixed
+  network and socket fixtures independently.
+
+Both use the [same pinned packages](requirements.txt). The offline tests
+cannot verify a real gateway's NAT, address inventory or change hooks.

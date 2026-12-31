@@ -1,0 +1,33 @@
+[Unit]
+Description=One isolated web fetch
+
+[Service]
+User=web-fetch
+Group=web-fetch
+NetworkNamespacePath=/run/netns/fetch-client
+RootDirectory=/opt/web-fetch/root
+BindReadOnlyPaths=/run/web-fetch-policy/deny:/etc/deny /run/web-fetch-policy/resolv.conf:/etc/resolv.conf
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET
+SystemCallArchitectures=native
+SystemCallFilter=~@privileged @mount @debug io_uring_setup io_uring_enter io_uring_register
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+MemoryMax=128M
+MemorySwapMax=0
+TasksMax=8
+LimitCORE=0
+LimitCPU=6
+RuntimeMaxSec=15
+TimeoutStopSec=1
+StandardInput=socket
+StandardOutput=journal
+StandardError=null
+ExecStart=/usr/bin/python3 -ISB /app/worker.py ${CLIENT_UID}
+EnvironmentFile=/etc/web-fetch/client.env
