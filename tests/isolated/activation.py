@@ -1,5 +1,6 @@
 """Observe peer credentials, limits and a disconnect during a real, stalled DNS query."""
 
+import errno
 import os
 from pathlib import Path
 import socket
@@ -26,6 +27,13 @@ def worker():
     with socket.socket(fileno=0) as connection:
         if peer(connection)[1] != 1000 or os.getuid() != 1001:
             raise RuntimeError("Unexpected client or service identity")
+        try:
+            socket.socket(socket.AF_UNIX).close()
+        except OSError as exc:
+            if exc.errno not in (errno.EAFNOSUPPORT, errno.EPERM):
+                raise
+        else:
+            raise RuntimeError("Worker can create Unix sockets")
         status = dict(row.split(":", 1) for row in Path("/proc/self/status").read_text().splitlines())
         if int(status["CapEff"], 16) or int(status["NoNewPrivs"]) != 1:
             raise RuntimeError("Unexpected worker privileges")
@@ -54,7 +62,7 @@ def verify(command, operation, previous=None):
         if pid == previous:
             raise RuntimeError("Worker was reused")
         print("PASS client sees PID 1 uid 0, service uid 1001 sees client uid 1000")
-        print("PASS 64 MiB, 8 tasks, NoNewPrivileges, no effective capabilities")
+        print("PASS 64 MiB, 8 tasks, NoNewPrivileges, no capabilities or new Unix sockets")
         sock.sendall(command)
         for _ in range(100):
             if Path(f"/run/{operation}-waiting").exists():

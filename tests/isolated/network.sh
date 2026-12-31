@@ -38,7 +38,14 @@ printf 'hosts: dns\n' > /etc/netns/client/nsswitch.conf
 # The only forward route requires a mark from the independent router.
 ip -n router route add default via 10.77.1.1 table 200
 ip -n router rule add pref 50 iif inside fwmark 1 lookup 200
-ip -n router rule add pref 51 iif inside prohibit
+# Deny worker traffic before local delivery, even without the nftables table.
+# Keep the kernel's ARP route lookups working on both virtual interfaces.
+for protocol in 1 6 17; do
+    ip -n router rule add pref 51 iif inside ipproto "$protocol" prohibit
+done
+ip -n router rule add pref 60 lookup local
+ip -n router rule add pref 61 iif inside prohibit
+ip -n router rule del pref 0
 router nft -f - <<'RULES'
 table ip test {
     set own { type ipv4_addr; elements = { 93.184.216.33 }; }
@@ -48,6 +55,7 @@ table ip test {
     chain check {
         type filter hook prerouting priority 0; policy accept;
         iifname "inside" ip daddr 93.184.216.30 udp dport 53 meta mark set 1
+        iifname "inside" ip daddr 93.184.216.30 tcp dport 53 meta mark set 1
         iifname "inside" ip daddr @own drop
         iifname "inside" ip daddr { 93.184.216.31, 93.184.216.32 } tcp dport { 80, 443 } meta mark set 1
     }

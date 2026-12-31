@@ -14,8 +14,9 @@ OWN = "93.184.216.33"
 
 
 def dns():
-    with socket.socket(type=socket.SOCK_DGRAM) as sock:
-        sock.bind(("93.184.216.30", 53))
+    endpoint = ("93.184.216.30", 53)
+    with socket.socket(type=socket.SOCK_DGRAM) as sock, socket.create_server(endpoint) as tcp:
+        sock.bind(endpoint)
         seen = set()
         while True:
             data, peer = sock.recvfrom(1024)
@@ -40,7 +41,18 @@ def dns():
             for ip in answers:
                 address = socket.inet_pton(socket.AF_INET6 if qtype == 28 else socket.AF_INET, ip)
                 reply += struct.pack("!6H", 0xc00c, qtype, 1, 0, 0, len(address)) + address
-            sock.sendto(reply, peer)
+            if key == "dual" and qtype == 1:
+                # A truncated UDP reply makes the resolver retry the same question over TCP.
+                sock.sendto(data[:2] + struct.pack("!5H", 0x8380, 1, 0, 0, 0) + data[12:end+4], peer)
+                with tcp.accept()[0] as conn:
+                    size = int.from_bytes(conn.recv(2, socket.MSG_WAITALL), "big")
+                    query = conn.recv(size, socket.MSG_WAITALL)
+                    if query[12:end+4] != data[12:end+4]:
+                        raise ValueError("Unexpected TCP question")
+                    conn.sendall(len(reply).to_bytes(2, "big") + query[:2] + reply[2:])
+                    print("TCP dual", flush=True)
+            else:
+                sock.sendto(reply, peer)
 
 
 class Site(BaseHTTPRequestHandler):

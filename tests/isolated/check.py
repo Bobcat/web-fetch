@@ -84,15 +84,17 @@ def clients():
 
 def network(state):
     expected = {"ready": {SITE, SECOND}, "disconnected": set(), "changed": {SECOND}}
-    for address in [SITE, SECOND, OWN, "192.0.2.9", "10.55.0.1"]:
+    targets = [(ip, 80) for ip in (SITE, SECOND, OWN, "192.0.2.9", "10.55.0.1")]
+    targets.extend([("10.77.0.1", 8080), ("10.77.1.2", 8080)])
+    for address, port in targets:
         allowed = address in expected[state]
         try:
-            with socket.create_connection((address, 80), timeout=.5):
+            with socket.create_connection((address, port), timeout=.5):
                 reached = True
         except OSError:
             reached = False
         if allowed != reached:
-            raise AssertionError((address, state, reached))
+            raise AssertionError((address, port, state, reached))
     print("PASS raw TCP", state)
 
 

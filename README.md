@@ -39,11 +39,11 @@ to the test network. The last two cover resource use and cancellation.
 
 | Control | What the tests observed |
 | --- | --- |
-| Limit requests | The client rejected an unsupported scheme, explicit port, userinfo and an IP literal before transport |
-| Check each address | Private, mixed and simulated own addresses failed. A DNS change stopped the second request. The dual-stack fixture worked over IPv4. A wrong-name certificate failed |
+| Limit requests | The fixture's URL rules rejected an unsupported scheme, explicit port, userinfo and an IP literal. Only names ending in `.test` are accepted |
+| Check each address | Private, mixed and simulated own addresses failed. A DNS change stopped the second request. The dual-stack fixture worked over IPv4. A truncated DNS response triggered a retry over TCP. A wrong-name certificate failed |
 | Check redirects | A second site worked without a cookie. A private target, an HTTPS downgrade and a loop failed |
-| Restrict routes independently | Raw TCP reached both allowed sites. Removing the router filter cut access to both. Marking one address as our own left only the other reachable |
-| Bound responses | The client read an HTML snippet and two binary signatures. It refused a non-identity encoding, more than 1 KiB and a slow response |
+| Restrict routes independently | Removing the filter cut off both sites. Both router addresses stayed unreachable even with a listener. Marking one site as our own blocked only that site |
+| Bound responses | The client read an HTML snippet and two binary signatures. It rejected non-identity encoding and bodies over 1 KiB. A silent server hit the one-second read timeout |
 | Limit workers | An unrelated user and a second connection while busy were refused. Closing the socket freed the worker during both DNS and an HTTP read |
 
 [The HTTP test](tests/isolated/check.py) uses Microsoft AntiSSRF with
@@ -56,7 +56,10 @@ closes redirects without reading their bodies.
 With systemd `Accept=yes` the client saw PID 1 and UID 0. The worker saw
 the client's UID. It ran with no effective capabilities, no new privileges,
 64 MiB of memory and a limit of eight tasks. A new process handled the
-next connection after each cancellation.
+next connection after each cancellation. The worker could use its
+inherited socket but could not create another Unix socket. In these
+fully emulated runs, we observed exit within about 55 ms of disconnect.
+The test polls every 25 ms. This is no guarantee of production latency.
 
 ## Repeat the tests
 
@@ -78,6 +81,38 @@ guest after each run.
    Check for exit code 0 and `PASS new worker after both disconnects`.
    The log should include two expected refusals while the slot is busy.
 
+### VM recipe
+
+The run used an Ubuntu 24.04 x86-64 kernel and an in-memory root
+filesystem. Prepare the guest image separately. No image is distributed.
+
+- Host packages for the build and boot include `qemu-system-x86`,
+  `seabios`, `cpio`, `kmod` and `zstd`.
+- Guest packages include `bash`, `busybox`, `coreutils`, `grep`,
+  `iproute2`, `nftables`, `openssl`, `python3.12`, `systemd` and
+  `util-linux`, with their libraries. Include `nf_tables`, `nfnetlink`,
+  `nft_reject_inet` and `veth` with their kernel dependencies.
+- The guest's `/init` mounts proc, sysfs, devtmpfs, devpts and tmpfs
+  for `/run` and `/dev/shm`, brings up loopback, loads the modules and
+  executes systemd. A one-shot unit runs the test with its wheel directory
+  on `PYTHONPATH`, writes to the serial console and powers off the guest.
+  Build the initramfs from this prepared tree in `newc` format.
+
+Run QEMU as an unprivileged user. The example uses the packaged QEMU
+firmware paths and names the prepared kernel and initramfs explicitly.
+
+```sh
+qemu-system-x86_64 -no-user-config -nodefaults -display none \
+  -monitor none -serial stdio -m 3100 -cpu max -accel tcg,thread=multi \
+  -smp 3 -nic none -no-reboot \
+  -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
+  -kernel vmlinuz-6.8.0-163-generic -initrd offline-lab.img \
+  -append 'console=ttyS0 quiet panic=-1 rdinit=/init web_fetch_isolated_lab=1 systemd.show_status=false'
+```
+
+Read the guest test result on the serial console. A clean QEMU exit
+only tells you that the VM stopped.
+
 ## Limits
 
 The lab permits only fixed destinations. It does not discover a host's
@@ -85,5 +120,7 @@ public IP, track VPN routes or prove that a production firewall stays
 closed during startup and address changes. The test servers return
 synthetic bytes. No document parser or real website is involved. These
 checks cover individual controls. A deployable fetch service still needs
-an authenticated protocol, process and filesystem isolation, request
-limits and verification of its actual network policy.
+an authenticated protocol, general URL validation, process and filesystem
+isolation, header limits and verification of its network policy. A read
+timeout limits silence. A separate deadline must bound the entire request
+across redirects, even if a server keeps sending a few bytes at a time.
